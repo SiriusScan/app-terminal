@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -15,21 +16,24 @@ func main() {
 
 	slog.Info("terminal service starting")
 
-	// Create and initialize terminal manager
-	manager, err := terminal.NewManager()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+
+	// Create and initialize terminal manager bound to the signal context
+	manager, err := terminal.NewManagerWithContext(ctx)
 	if err != nil {
+		stop()
 		slog.Error("failed to create terminal manager", "error", err)
 		os.Exit(1)
 	}
-
-	// Start listening for terminal commands
-	manager.ListenForCommands()
+	defer stop()
 	defer manager.Shutdown()
 
+	// Start listening for terminal commands with automatic reconnection
+	go manager.ListenForCommands()
+
 	// Wait for shutdown signal
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	<-sigChan
+	<-ctx.Done()
+	stop()
 
 	slog.Info("shutting down terminal service")
 }

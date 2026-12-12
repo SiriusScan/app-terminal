@@ -1,0 +1,13 @@
+# Compiled binaries
+/main
+/terminal
+/app-terminal
+
+# Air hot-reload artifacts
+tmp/
+air.log
+
+# Go test and build artifacts
+*.test
+*.out
+coverage.txt

@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -46,14 +47,37 @@ func NewPowerShell() (*PowerShell, error) {
 	return &PowerShell{}, nil
 }
 
-func (p *PowerShell) Execute(command string) (string, error) {
-	// Create PowerShell process with formatting
-	formattedCmd := fmt.Sprintf(`
+// buildPowerShellCommand wraps a user command for headless PowerShell execution.
+// Console resize is skipped when stdout is redirected (non-TTY containers) and
+// guarded with try/catch so RawUI errors never fail or pollute command output.
+// The user command runs inside a scriptblock (& { ... }) so variable
+// assignments, control flow, and multi-statement commands pipe cleanly into
+// Out-String without PowerShell parse errors.
+func buildPowerShellCommand(command string) string {
+	return fmt.Sprintf(`try {
+	if ((-not [Console]::IsOutputRedirected) -and $Host -and $Host.UI -and $Host.UI.RawUI) {
 		$Host.UI.RawUI.BufferSize = New-Object Management.Automation.Host.Size(120, 50)
 		$Host.UI.RawUI.WindowSize = New-Object Management.Automation.Host.Size(120, 50)
-		$OutputEncoding = [Console]::OutputEncoding = [Text.Encoding]::UTF8
-		%s | Out-String -Width 120
-	`, command)
+	}
+} catch {}
+$OutputEncoding = [Text.Encoding]::UTF8
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+& {
+%s
+} | Out-String -Width 120`, command)
+}
+
+func (p *PowerShell) Execute(command string) (string, error) {
+	return p.ExecuteContext(context.Background(), command)
+}
+
+func (p *PowerShell) ExecuteContext(ctx context.Context, command string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Create PowerShell process with formatting
+	formattedCmd := buildPowerShellCommand(command)
 
 	args := []string{
 		"-NoProfile",
@@ -62,7 +86,7 @@ func (p *PowerShell) Execute(command string) (string, error) {
 		formattedCmd,
 	}
 
-	cmd := exec.Command("pwsh", args...)
+	cmd := exec.CommandContext(ctx, "pwsh", args...)
 
 	var stdout, stderr boundedOutput
 	cmd.Stdout = &stdout
