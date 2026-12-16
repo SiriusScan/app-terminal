@@ -2,10 +2,8 @@ package terminal
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"reflect"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,24 +12,40 @@ import (
 	"github.com/SiriusScan/go-api/sirius/queue"
 )
 
+func intPtr(v int) *int { return &v }
+
+// fakeExecutor records calls. By default it returns output with exit code 0;
+// fn overrides the result.
 type fakeExecutor struct {
 	mu       sync.Mutex
 	commands []string
+	timeouts []time.Duration
 	output   string
-	err      error
+	fn       func(ctx context.Context, command string, timeout time.Duration) ExecResult
 	closed   atomic.Int32
 }
 
-func (f *fakeExecutor) ExecuteContext(_ context.Context, command string) (string, error) {
+func (f *fakeExecutor) Execute(ctx context.Context, command string, timeout time.Duration) ExecResult {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.commands = append(f.commands, command)
-	return f.output, f.err
+	f.timeouts = append(f.timeouts, timeout)
+	fn := f.fn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, command, timeout)
+	}
+	return ExecResult{Output: f.output, ExitCode: intPtr(0), Duration: 5 * time.Millisecond}
 }
 
 func (f *fakeExecutor) Close() error {
 	f.closed.Add(1)
 	return nil
+}
+
+func (f *fakeExecutor) calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.commands)
 }
 
 func (f *fakeExecutor) lastCommand() string {
@@ -41,6 +55,15 @@ func (f *fakeExecutor) lastCommand() string {
 		return ""
 	}
 	return f.commands[len(f.commands)-1]
+}
+
+func (f *fakeExecutor) lastTimeout() time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.timeouts) == 0 {
+		return 0
+	}
+	return f.timeouts[len(f.timeouts)-1]
 }
 
 func TestNewManagerDefaultsToListenWithRetry(t *testing.T) {
@@ -237,138 +260,4 @@ func TestManagerShutdownTimeoutDoesNotHang(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("Shutdown hung for %v, expected prompt return after shutdownTimeout", elapsed)
 	}
-}
-
-func mustMarshalCommand(t *testing.T, cmd Command) string {
-	t.Helper()
-	payload, err := json.Marshal(cmd)
-	if err != nil {
-		t.Fatalf("failed to marshal command: %v", err)
-	}
-	return string(payload)
-}
-
-func TestManagerHandleCommand(t *testing.T) {
-	t.Run("empty command sends connection confirmation", func(t *testing.T) {
-		exec := &fakeExecutor{}
-		m := newManager(context.Background(), exec, nil)
-		defer m.Shutdown()
-
-		var sentQueue, sentBody string
-		m.sendFunc = func(qName, message string) error {
-			sentQueue = qName
-			sentBody = message
-			return nil
-		}
-
-		m.handleCommand(mustMarshalCommand(t, Command{Command: "", ResponseQueue: "resp-1"}))
-
-		if sentQueue != "resp-1" || sentBody != "Connected" {
-			t.Fatalf("sent (%q, %q), want (%q, %q)", sentQueue, sentBody, "resp-1", "Connected")
-		}
-		if exec.lastCommand() != "" {
-			t.Fatalf("executor should not run for connection test, got %q", exec.lastCommand())
-		}
-	})
-
-	t.Run("invalid JSON is ignored safely", func(t *testing.T) {
-		exec := &fakeExecutor{}
-		m := newManager(context.Background(), exec, nil)
-		defer m.Shutdown()
-
-		sendCalled := false
-		m.sendFunc = func(_, _ string) error {
-			sendCalled = true
-			return nil
-		}
-
-		m.handleCommand("{not-json")
-
-		if sendCalled {
-			t.Fatal("should not send response for invalid JSON")
-		}
-		if exec.lastCommand() != "" {
-			t.Fatal("should not execute command for invalid JSON")
-		}
-	})
-
-	t.Run("executes assignment command and sends response", func(t *testing.T) {
-		exec := &fakeExecutor{output: "2\n"}
-		m := newManager(context.Background(), exec, nil)
-		defer m.Shutdown()
-
-		var sentQueue, sentBody string
-		m.sendFunc = func(qName, message string) error {
-			sentQueue = qName
-			sentBody = message
-			return nil
-		}
-
-		m.handleCommand(mustMarshalCommand(t, Command{
-			Command:       "$x = 1; $x + 1",
-			UserID:        "u1",
-			ResponseQueue: "resp-2",
-		}))
-
-		if exec.lastCommand() != "$x = 1; $x + 1" {
-			t.Fatalf("executed command = %q, want %q", exec.lastCommand(), "$x = 1; $x + 1")
-		}
-		if sentQueue != "resp-2" || sentBody != "2\n" {
-			t.Fatalf("sent (%q, %q), want (%q, %q)", sentQueue, sentBody, "resp-2", "2\n")
-		}
-	})
-
-	t.Run("formats Get- commands unless already formatted", func(t *testing.T) {
-		exec := &fakeExecutor{output: "table\n"}
-		m := newManager(context.Background(), exec, nil)
-		defer m.Shutdown()
-		m.sendFunc = func(_, _ string) error { return nil }
-
-		m.handleCommand(mustMarshalCommand(t, Command{Command: "Get-Process", ResponseQueue: "resp-3"}))
-
-		want := "Get-Process | Format-Table -AutoSize | Out-String -Width 120"
-		if exec.lastCommand() != want {
-			t.Fatalf("executed command = %q, want %q", exec.lastCommand(), want)
-		}
-
-		m.handleCommand(mustMarshalCommand(t, Command{Command: "Get-Process | Format-Table", ResponseQueue: "resp-3"}))
-		if exec.lastCommand() != "Get-Process | Format-Table" {
-			t.Fatalf("already-formatted command was modified: %q", exec.lastCommand())
-		}
-	})
-
-	t.Run("returns error message when execution fails", func(t *testing.T) {
-		exec := &fakeExecutor{output: "bad syntax", err: errors.New("exit status 1")}
-		m := newManager(context.Background(), exec, nil)
-		defer m.Shutdown()
-
-		var sentBody string
-		m.sendFunc = func(_, message string) error {
-			sentBody = message
-			return nil
-		}
-
-		m.handleCommand(mustMarshalCommand(t, Command{Command: "Broken-Cmd", ResponseQueue: "resp-4"}))
-
-		if !strings.Contains(sentBody, "Error executing command") || !strings.Contains(sentBody, "bad syntax") {
-			t.Fatalf("error response = %q, want error prefix and stderr output", sentBody)
-		}
-	})
-
-	t.Run("handles nil executor cleanly", func(t *testing.T) {
-		m := newManager(context.Background(), nil, nil)
-		defer m.Shutdown()
-
-		var sentBody string
-		m.sendFunc = func(_, message string) error {
-			sentBody = message
-			return nil
-		}
-
-		m.handleCommand(mustMarshalCommand(t, Command{Command: "Get-Date", ResponseQueue: "resp-5"}))
-
-		if sentBody != "Error: PowerShell session not initialized" {
-			t.Fatalf("response = %q, want %q", sentBody, "Error: PowerShell session not initialized")
-		}
-	})
 }

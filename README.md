@@ -77,9 +77,59 @@ version: // Show terminal version
    - Returns response via queue
 5. Frontend displays formatted response
 
-The worker retains up to 64 KiB each from standard output and standard error.
-It appends `[output truncated]` when the stream returned in the reply exceeds that
-limit. Command text and subprocess output are excluded from worker service logs.
+Each command runs in a fresh `pwsh -NoProfile -NonInteractive` process in its
+own process group, with stdin from `/dev/null`. The command text is never spliced
+into a script: it travels base64 (UTF-8) in `SIRIUS_COMMAND_B64`, and a static
+wrapper compiles it as a script block. Every PowerShell stream and native stderr
+is merged, in order, into the output (`WARNING:`, `ERROR:` and `VERBOSE:`
+prefixes mark the record type). The exit code is the last native command's exit
+code, else 1 when an error record was written, else 0; a command that does not
+parse exits 2 with `ParseError: ...`. Output is limited to 64 KiB (the start is kept and
+`[output truncated]` appended). A stray `break` or `continue` (for example out of
+`ForEach-Object`) ends only the command, so its exit code is still reported.
+Every line, formatted tables included, is written as soon as it exists, so output
+survives `exit N` and a timeout. A timeout first sends SIGINT to the process
+group (pwsh stops and writes any table it still holds), then SIGKILL to the whole
+group, children included, after pwsh exits or 2 seconds. Command text and subprocess output are excluded from worker
+service logs.
+
+## Protocol v2
+
+Requests on the `terminal` queue keep the legacy fields (`command`, `userId`,
+`timestamp`, `responseQueue`) and may add:
+
+| Field | Meaning |
+| --- | --- |
+| `protocol` | `2` selects the JSON reply below. |
+| `requestId` | Caller-generated UUID, echoed in the reply. |
+| `timeoutSeconds` | Per-command timeout; default 120, clamped to 1-900. Legacy requests also get the default. |
+| `startBy` | ISO-8601 time. A command that would start later is not run and replies `expired`. |
+
+A protocol 2 reply is published to the default exchange with routing key
+`responseQueue`, without declaring the queue, so a reply to a queue the caller
+already deleted is dropped. Callers use their own reply queue
+(`terminal_response.<requestId>`, declared non-durable, not auto-delete, not exclusive) and
+delete it when done. The reply is:
+
+```json
+{ "protocol": 2, "requestId": "...", "status": "completed",
+  "exitCode": 0, "output": "...", "truncated": false, "durationMs": 312 }
+```
+
+`status` is `completed` (exit 0), `failed` (non-zero exit, including parse
+errors), `timeout` (killed; `output` is partial, `exitCode` is null), `expired`
+(not run) or `error` (engine-side failure; `output` holds the error). `output`
+has LF line endings, no trailing whitespace and no status trailer.
+
+Requests without `protocol` get plain text as before, declared and published to
+`responseQueue`. A non-completed status adds a trailer line: `[exit code N]`,
+`[timed out after Ns; output above is partial]` or
+`[not run: the request expired before the engine started it]`. An error reply
+starts with `Error executing command: `.
+
+Protocol 2 requests run up to four at once. Legacy requests run one at a time
+and also take one of the four slots. The old automatic `Format-Table` rewrite of
+`Get-*` commands is gone.
 
 ## Configuration
 
@@ -103,11 +153,10 @@ limit. Command text and subprocess output are excluded from worker service logs.
 
 ### PowerShell Configuration
 
-```powershell
-$Host.UI.RawUI.BufferSize = New-Object Management.Automation.Host.Size(120, 50)
-$Host.UI.RawUI.WindowSize = New-Object Management.Automation.Host.Size(120, 50)
-$OutputEncoding = [Console]::OutputEncoding = [Text.Encoding]::UTF8
-```
+The wrapper lives in `internal/terminal/powershell.go` (`wrapperScript`). It sets
+UTF-8 output, `$ErrorActionPreference = 'Continue'`, plain-text rendering, and
+formats objects with an `Out-String -Stream -Width 200` formatter that is flushed
+before the next string or stream record, on `exit` and when the pipeline stops.
 
 ## Security Considerations
 
